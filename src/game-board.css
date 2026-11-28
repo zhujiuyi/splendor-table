@@ -159,35 +159,16 @@
   background: linear-gradient(110deg, var(--board-accent-tint), #f6faf4 88%);
 }
 
-.turn-banner.has-takeover {
-  flex-wrap: wrap;
-}
-
-.takeover-control {
+.turn-notes {
   display: flex;
-  flex: 0 0 100%;
   align-items: center;
-  gap: 9px;
-  padding-top: 9px;
-  border-top: 1px solid var(--board-line);
-  color: var(--board-gold);
-}
-
-.takeover-control > svg {
-  flex: 0 0 auto;
-}
-
-.takeover-copy {
-  flex: 1 1 auto;
   min-width: 0;
+  max-width: 50%;
+  gap: clamp(10px, 2vw, 20px);
 }
 
-.takeover-copy strong {
-  font-size: .87rem;
-}
-
-.takeover-control .takeover-copy p {
-  margin-top: 2px;
+.turn-notes-idle {
+  position: absolute;
 }
 
 .turn-symbol {
@@ -244,7 +225,6 @@
 }
 
 .turn-banner .remaining-players {
-  max-width: 40%;
   margin: 0;
   color: var(--board-gold);
   overflow-wrap: anywhere;
@@ -253,6 +233,15 @@
 
 .turn-banner .board-button {
   flex: 0 0 auto;
+}
+
+.turn-banner .seat-control {
+  min-width: 84px;
+}
+
+.turn-banner .board-alert {
+  color: var(--board-danger);
+  overflow-wrap: anywhere;
 }
 
 .board-grid {
@@ -1184,9 +1173,15 @@
     flex-basis: 0;
   }
 
-  .turn-banner .remaining-players {
+  .turn-notes {
+    order: 1;
+    flex: 0 0 100%;
+    flex-wrap: wrap;
     max-width: none;
-    flex-basis: 100%;
+    gap: 6px 10px;
+  }
+
+  .turn-banner .remaining-players {
     text-align: start;
   }
 

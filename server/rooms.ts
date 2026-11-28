@@ -142,6 +142,12 @@ export function registerRooms(io: RoomServer, store: RoomStore): () => void {
     broadcast(room)
   }
 
+  function confirmControl(room: StoredRoom): CommandResult {
+    // Clients unlock their controls on acknowledgement, after seeing the new controller.
+    publish(room)
+    return {}
+  }
+
   function requireUnseated(socket: RoomSocket): void {
     if (socket.data.seat) throw new RoomError('请先退出当前房间。')
   }
@@ -301,10 +307,20 @@ export function registerRooms(io: RoomServer, store: RoomStore): () => void {
       return { room }
     }))
 
+    socket.on('room:delegate', receive(() => {
+      const { room, member } = currentRoom(socket)
+      if (room.status !== 'playing') throw new RoomError('当前房间没有进行中的牌局。')
+      if (member.controller === 'human') {
+        setBotController(member, 'manual')
+        store.save(room)
+      }
+      return confirmControl(room)
+    }))
+
     socket.on('room:takeover', receive(() => {
       const { room, member, now } = currentRoom(socket)
       if (room.status !== 'playing') throw new RoomError('当前房间没有进行中的牌局。')
-      if (member.controller === 'human' || member.takeoverPending) return { room }
+      if (member.controller === 'human' || member.takeoverPending) return confirmControl(room)
 
       if (currentMember(room) === member && room.turnDeadline !== null && room.turnDeadline <= now) {
         member.takeoverPending = true
@@ -312,7 +328,7 @@ export function registerRooms(io: RoomServer, store: RoomStore): () => void {
         setHumanController(member)
       }
       store.save(room)
-      return { room }
+      return confirmControl(room)
     }))
 
     socket.on('room:endVote', receive(() => {

@@ -30,7 +30,7 @@ import {
   type GameAction,
 } from "../shared/game";
 import { readSaved, save } from "./storage";
-import { useRoom, previousRoom, savedSeat, inviteUrl } from "./room";
+import { useRoom, previousRoom, savedSeat, inviteUrl, type SeatControl } from "./room";
 import { tap } from "./sound";
 import GameBoard from "./GameBoard.vue";
 import ModalShell from "./ModalShell.vue";
@@ -44,6 +44,7 @@ const screen = ref<Screen>("home"),
   error = ref(""),
   notice = ref(""),
   busy = ref(false);
+const controlPending = ref<SeatControl | null>(null);
 const name = ref(readSaved<string>("splendor:name") || ""),
   code = ref("");
 const sound = ref(readSaved<boolean>("splendor:sound") ?? true);
@@ -89,9 +90,12 @@ const pendingOfflinePlayers = computed(() =>
   lostPlayers.value.filter((m) => !m.left && m.controller === "human"),
 );
 const visibleTurnSeconds = computed(() => {
-  const game = room.value?.game;
+  const current = room.value;
+  if (!connected.value || current?.status !== "playing") return null;
+  const game = current.game;
   const currentId = game?.players[game.turn]?.id;
-  return room.value?.members.some((m) => m.id === currentId && m.controller === "human")
+  if (controlPending.value === "delegate" && currentId === seat.value?.playerId) return null;
+  return current.members.some((m) => m.id === currentId && m.controller === "human")
     ? turnSeconds.value
     : null;
 });
@@ -235,6 +239,16 @@ async function enterRoom(
 async function command(event: string, data: object = {}) {
   await perform(async () => {
     await send(event, data);
+  });
+}
+async function switchSeatControl(control: SeatControl) {
+  await perform(async () => {
+    controlPending.value = control;
+    try {
+      await send(`room:${control}`, {});
+    } finally {
+      controlPending.value = null;
+    }
   });
 }
 async function play(action: GameAction) {
@@ -480,13 +494,14 @@ onUnmounted(() => {
         :members="room.members"
         :turn-seconds="visibleTurnSeconds"
         :overlay-open="modal === 'leave'"
+        :control-pending="controlPending"
         mode="room"
         :busy="busy || !connected"
         :message="error"
         @action="play"
         @leave="openModal('leave')"
         @rematch="rematch"
-        @takeover="command('room:takeover')"
+        @seat-control="switchSeatControl"
       />
       <section v-else class="lobby-pane">
         <div class="lobby-card">

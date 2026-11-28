@@ -3,7 +3,7 @@ import type { GameAction, GameView } from '../shared/game'
 export type RoomStatus = 'lobby' | 'playing' | 'finished'
 export type EndReason = 'completed' | 'abandoned'
 export type Controller = 'human' | 'bot'
-export type BotReason = 'left' | 'offline' | 'timeout'
+export type BotReason = 'left' | 'offline' | 'timeout' | 'manual'
 
 export interface RoomMember {
   id: string
@@ -55,6 +55,7 @@ export interface ClientRoomEvents {
   'game:action': (payload: ActionRequest, reply: Reply) => void
   'room:rematch': (payload: Empty, reply: Reply) => void
   'room:leave': (payload: Empty, reply: Reply) => void
+  'room:delegate': (payload: Empty, reply: Reply) => void
   'room:takeover': (payload: Empty, reply: Reply) => void
   'room:endVote': (payload: Empty, reply: Reply) => void
 }

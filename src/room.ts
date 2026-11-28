@@ -9,6 +9,7 @@ interface Credentials {
   token: string;
   playerId: string;
 }
+export type SeatControl = "delegate" | "takeover";
 const COUNTDOWN_SECONDS = 20;
 const key = (code: string) => "splendor:seat:" + code;
 export const savedSeat = (code: string) => readSaved<Credentials>(key(code));
@@ -38,7 +39,8 @@ export function useRoom(
   function remainingTurnTime() {
     const deadline = room.value?.status === "playing" ? room.value.turnDeadline : null;
     const now = serverTimeAt(performance.now());
-    return deadline == null || now === null ? null : Math.max(0, deadline - now);
+    if (deadline == null || now === null || !Number.isFinite(deadline) || !Number.isFinite(now)) return null;
+    return Math.max(0, deadline - now);
   }
   function refreshTurnClock() {
     window.clearTimeout(turnTimer);

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, watchEffect } from 'vue'
 import { ArrowLeft, Bot, CircleHelp, Crown, Gem, Layers, List, Minus, Plus, Sparkles, Trophy, X } from 'lucide-vue-next'
-import type { RoomMember } from '../server/protocol'
+import type { BotReason, RoomMember } from '../server/protocol'
 import {
   COLORS,
   defaultPayment,
@@ -15,6 +15,7 @@ import {
 } from '../shared/game'
 import BoardCard from './BoardCard.vue'
 import BoardGem from './BoardGem.vue'
+import type { SeatControl } from './room'
 import TurnCountdown from './TurnCountdown.vue'
 
 const props = defineProps<{
@@ -26,6 +27,7 @@ const props = defineProps<{
   members?: RoomMember[]
   turnSeconds?: number | null
   overlayOpen?: boolean
+  controlPending?: SeatControl | null
   message?: string
 }>()
 
@@ -33,7 +35,7 @@ const emit = defineEmits<{
   action: [action: GameAction]
   leave: []
   rematch: []
-  takeover: []
+  seatControl: [control: SeatControl]
 }>()
 
 const names: Record<Token, string> = {
@@ -57,17 +59,18 @@ const me = computed(() => props.game.players.find(player => player.id === props.
 const activePlayer = computed(() => props.game.players[props.game.turn])
 const membersById = computed(() => new Map(props.members?.map(member => [member.id, member])))
 const activeMember = computed(() => membersById.value.get(activePlayer.value?.id))
-const myHosting = computed(() => {
+const myMember = computed(() => {
   if (props.mode !== 'room' || props.game.phase === 'finished') return null
   const member = membersById.value.get(props.playerId)
-  return member?.controller === 'bot' ? member : null
+  return member && !member.left ? member : null
 })
+const myHosting = computed(() => myMember.value?.controller === 'bot' ? myMember.value : null)
 const myTurn = computed(() => props.game.phase !== 'finished' && activePlayer.value?.id === props.playerId)
-const canControlTurn = computed(() => myTurn.value && !myHosting.value && props.turnSeconds !== 0)
+const canControlTurn = computed(() => myTurn.value && !myHosting.value && props.controlPending !== 'delegate' && props.turnSeconds !== 0)
 const canAct = computed(() => canControlTurn.value && props.game.phase === 'action')
 const choiceBlocked = computed(() => !canControlTurn.value || props.busy)
 const canReserve = computed(() => canAct.value && !!me.value && me.value.reservedCount < 3)
-const hostingReason = { left: '已离开', offline: '掉线', timeout: '超时' }
+const hostingReason: Record<BotReason, string> = { left: '已离开', offline: '掉线', timeout: '超时', manual: '手动开启' }
 const memberStatus = computed(() => Object.fromEntries((props.members ?? []).map(member => {
   if (member.controller === 'bot') {
     return [member.id, member.botReason ? `电脑托管 · ${hostingReason[member.botReason]}` : '电脑托管']
@@ -151,6 +154,13 @@ const dialog = computed(() => {
   return null
 })
 const requiresChoice = computed(() => dialog.value === 'discard' || dialog.value === 'noble')
+const boardClock = computed(() => dialog.value || props.overlayOpen ? null : (props.turnSeconds ?? null))
+const controlLabel = computed(() => {
+  if (myHosting.value?.takeoverPending) return '已登记接管'
+  if (props.controlPending === 'delegate') return '托管中…'
+  if (props.controlPending === 'takeover') return '接管中…'
+  return myHosting.value ? '接管' : '托管'
+})
 
 watchEffect(() => {
   const element = panel.value
@@ -300,6 +310,8 @@ const turnHeading = computed(() => {
 })
 const turnDetail = computed(() => {
   if (props.game.phase === 'finished') return ''
+  if (myHosting.value?.takeoverPending) return '电脑完成当前回合后自动接管'
+  if (myHosting.value && !myTurn.value) return '你的座位由电脑托管'
   if (props.game.phase === 'discard') return canControlTurn.value ? '请退回多余的筹码' : '正在退回多余的筹码'
   if (props.game.phase === 'noble') return canControlTurn.value ? '请选择一位贵族' : '正在选择来访的贵族'
   if (canPass.value) return '当前可以跳过回合'
@@ -341,8 +353,7 @@ const winners = computed(() => results.value.filter(result => result.won).map(({
 
     <section class="turn-banner" :class="{
       'own-turn': myTurn && !myHosting,
-      'pinned-turn': turnSeconds != null || myHosting,
-      'has-takeover': myHosting,
+      'pinned-turn': turnSeconds != null || myMember,
     }">
       <div class="turn-symbol">
         <Trophy v-if="game.phase === 'finished'" :size="24" aria-hidden="true" />
@@ -354,26 +365,25 @@ const winners = computed(() => results.value.filter(result => result.won).map(({
         </div>
         <h1>{{ turnHeading }}</h1>
         <p v-if="turnDetail">{{ turnDetail }}</p>
+        <p v-if="message && !dialog && !overlayOpen" class="board-alert" role="alert">{{ message }}</p>
       </div>
-      <TurnCountdown
-        v-if="mode === 'room' && game.phase !== 'finished'"
-        :seconds="dialog || overlayOpen ? null : (turnSeconds ?? null)"
-      />
-      <p v-if="remainingPlayers.length" class="remaining-players">本轮待行动 · {{ remainingPlayers.join('、') }}</p>
+      <div
+        v-if="(mode === 'room' && game.phase !== 'finished') || remainingPlayers.length"
+        class="turn-notes"
+        :class="{ 'turn-notes-idle': boardClock === null && !remainingPlayers.length }"
+      >
+        <TurnCountdown v-if="mode === 'room' && game.phase !== 'finished'" :seconds="boardClock" />
+        <p v-if="remainingPlayers.length" class="remaining-players">本轮待行动 · {{ remainingPlayers.join('、') }}</p>
+      </div>
       <button v-if="game.phase === 'finished'" class="board-button primary" type="button" @click="resultsOpen = true">查看结算</button>
-      <div v-if="myHosting" class="takeover-control">
-        <Bot :size="21" aria-hidden="true" />
-        <div class="takeover-copy" role="status">
-          <strong>电脑托管中</strong>
-          <p>{{ myHosting.takeoverPending ? '已登记接管，当前回合由电脑完成。' : '点击接管，取回你的座位。' }}</p>
-        </div>
-        <button
-          class="board-button primary"
-          type="button"
-          :disabled="busy || myHosting.takeoverPending"
-          @click="emit('takeover')"
-        >接管</button>
-      </div>
+      <button
+        v-if="myMember"
+        class="board-button seat-control"
+        :class="myHosting ? 'primary' : 'secondary'"
+        type="button"
+        :disabled="busy || !!myHosting?.takeoverPending"
+        @click="emit('seatControl', myHosting ? 'takeover' : 'delegate')"
+      ><Bot :size="17" aria-hidden="true" /> {{ controlLabel }}</button>
     </section>
 
     <div class="board-grid">
@@ -669,11 +679,6 @@ const winners = computed(() => results.value.filter(result => result.won).map(({
               </div>
             </div>
           </div>
-          <div class="dialog-buttons">
-            <button class="board-button quiet pause-choice" type="button" @click="emit('leave')">暂时离开</button>
-            <span class="mini-label" aria-live="polite">{{ discardCount }} / {{ discardNeeded }} 枚</span>
-            <button class="board-button primary" type="button" :disabled="discardCount !== discardNeeded || choiceBlocked" @click="submitDiscard">确认退筹码</button>
-          </div>
         </template>
 
         <template v-else-if="dialog === 'noble'">
@@ -697,9 +702,6 @@ const winners = computed(() => results.value.filter(result => result.won).map(({
               </span>
               <span class="choose-noble">接待</span>
             </button>
-          </div>
-          <div class="dialog-buttons">
-            <button class="board-button quiet pause-choice" type="button" @click="emit('leave')">暂时离开</button>
           </div>
         </template>
 
@@ -733,13 +735,23 @@ const winners = computed(() => results.value.filter(result => result.won).map(({
             <li><strong>买发展卡</strong>　每张牌提供 1 个永久折扣，部分牌同时带来声望。费用先减折扣，黄金可以代替任何颜色的普通筹码。</li>
             <li><strong>预留发展卡</strong>　可以挑市场明牌，也能从任一级牌堆盲抽 1 张。库存有黄金时同时拿 1 枚，每人最多预留 3 张。</li>
             <li><strong>回合收尾</strong>　超出 10 枚就退回多余筹码。符合条件时贵族会来访，每回合最多获得一位。</li>
-            <li v-if="mode === 'room'"><strong>联机限时</strong>　每回合 60 秒，最后 20 秒显示倒计时。超时后由电脑托管，可点「接管」取回座位。</li>
+            <li v-if="mode === 'room'"><strong>联机限时与托管</strong>　每回合 60 秒，最后 20 秒显示倒计时。对局中随时可点「托管」让电脑代打，超时后也会自动托管。点「接管」可取回座位。</li>
             <li><strong>结束条件</strong>　有人达到 15 分后打完当轮。总分最高者胜，同分者比较已购发展卡张数，少者胜。依然相同则共享胜利。</li>
           </ul>
           <div class="dialog-buttons">
             <button class="board-button primary" type="button" @click="closeDialog">回到牌桌</button>
           </div>
         </template>
+        <div v-if="requiresChoice" class="dialog-buttons">
+          <button class="board-button quiet pause-choice" type="button" @click="emit('leave')">暂时离开</button>
+          <button v-if="myMember" class="board-button secondary" type="button" :disabled="busy" @click="emit('seatControl', 'delegate')">
+            <Bot :size="17" aria-hidden="true" /> {{ controlLabel }}
+          </button>
+          <template v-if="dialog === 'discard'">
+            <span class="mini-label" aria-live="polite">{{ discardCount }} / {{ discardNeeded }} 枚</span>
+            <button class="board-button primary" type="button" :disabled="discardCount !== discardNeeded || choiceBlocked" @click="submitDiscard">确认退筹码</button>
+          </template>
+        </div>
         <p v-if="message" class="board-alert" role="alert">{{ message }}</p>
       </div>
     </dialog>
