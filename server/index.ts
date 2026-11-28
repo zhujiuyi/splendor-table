@@ -33,14 +33,18 @@ app.get('/', (_request, response, next) => {
 
 const httpServer = createServer(app)
 const io: RoomServer = new Server(httpServer, { maxHttpBufferSize: 64 * 1024 })
-registerRooms(io, store)
+const stopRooms = registerRooms(io, store)
 
 httpServer.listen(port, host, () => {
   const address = httpServer.address()
   console.log('Room server listening', typeof address === 'object' && address ? address : { host, port })
 })
 
+let closing = false
 function close(): void {
+  if (closing) return
+  closing = true
+  stopRooms()
   void io.close(() => store.close())
 }
 

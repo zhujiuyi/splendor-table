@@ -2,12 +2,18 @@ import type { GameAction, GameView } from '../shared/game'
 
 export type RoomStatus = 'lobby' | 'playing' | 'finished'
 export type EndReason = 'completed' | 'abandoned'
+export type Controller = 'human' | 'bot'
+export type BotReason = 'left' | 'offline' | 'timeout'
 
 export interface RoomMember {
   id: string
   name: string
   ready: boolean
   online: boolean
+  controller: Controller
+  botReason?: BotReason
+  offlineDeadline?: number
+  takeoverPending?: boolean
   left?: boolean
   endVote?: boolean
 }
@@ -16,6 +22,8 @@ export interface RoomView {
   code: string
   hostId: string
   status: RoomStatus
+  serverNow: number
+  turnDeadline: number | null
   members: RoomMember[]
   game: GameView | null
   endReason?: EndReason
@@ -47,6 +55,7 @@ export interface ClientRoomEvents {
   'game:action': (payload: ActionRequest, reply: Reply) => void
   'room:rematch': (payload: Empty, reply: Reply) => void
   'room:leave': (payload: Empty, reply: Reply) => void
+  'room:takeover': (payload: Empty, reply: Reply) => void
   'room:endVote': (payload: Empty, reply: Reply) => void
 }
 

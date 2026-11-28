@@ -1,12 +1,16 @@
 import { DatabaseSync } from 'node:sqlite'
 import type { createGame } from '../shared/game'
-import type { EndReason, RoomStatus } from './protocol'
+import type { BotReason, Controller, EndReason, RoomStatus } from './protocol'
 
 export interface StoredMember {
   id: string
   name: string
   tokenHash: string | null
   ready: boolean
+  controller: Controller
+  botReason?: BotReason
+  offlineDeadline?: number
+  takeoverPending?: boolean
 }
 
 export interface StoredRoom {
@@ -16,6 +20,7 @@ export interface StoredRoom {
   members: StoredMember[]
   game: ReturnType<typeof createGame> | null
   revision: number
+  turnDeadline: number | null
   endReason?: EndReason
 }
 
@@ -25,9 +30,24 @@ interface ActionReceipt {
   revision: number
 }
 
+function decodeRoom(state: string): StoredRoom {
+  const room = JSON.parse(state) as StoredRoom
+  room.turnDeadline ??= null
+  for (const member of room.members) {
+    if (member.tokenHash === null) {
+      member.controller = 'bot'
+      member.botReason = 'left'
+    } else {
+      member.controller ??= 'human'
+    }
+  }
+  return room
+}
+
 export class RoomStore {
   private readonly database
   private readonly readRoom
+  private readonly readPlayingRooms
   private readonly insertRoom
   private readonly updateRoom
   private readonly deleteRoom
@@ -54,6 +74,7 @@ export class RoomStore {
       );
     `)
     this.readRoom = this.database.prepare('SELECT state FROM rooms WHERE code = ?')
+    this.readPlayingRooms = this.database.prepare("SELECT state FROM rooms WHERE json_extract(state, '$.status') = 'playing'")
     this.insertRoom = this.database.prepare('INSERT INTO rooms (code, state) VALUES (?, ?)')
     this.updateRoom = this.database.prepare('UPDATE rooms SET state = ? WHERE code = ?')
     this.deleteRoom = this.database.prepare('DELETE FROM rooms WHERE code = ?')
@@ -67,7 +88,11 @@ export class RoomStore {
 
   find(code: string): StoredRoom | undefined {
     const row = this.readRoom.get(code)
-    return row ? JSON.parse(row.state as string) as StoredRoom : undefined
+    return row ? decodeRoom(row.state as string) : undefined
+  }
+
+  playingRooms(): StoredRoom[] {
+    return this.readPlayingRooms.all().map(row => decodeRoom(row.state as string))
   }
 
   create(room: StoredRoom): void {

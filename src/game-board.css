@@ -159,6 +159,37 @@
   background: linear-gradient(110deg, var(--board-accent-tint), #f6faf4 88%);
 }
 
+.turn-banner.has-takeover {
+  flex-wrap: wrap;
+}
+
+.takeover-control {
+  display: flex;
+  flex: 0 0 100%;
+  align-items: center;
+  gap: 9px;
+  padding-top: 9px;
+  border-top: 1px solid var(--board-line);
+  color: var(--board-gold);
+}
+
+.takeover-control > svg {
+  flex: 0 0 auto;
+}
+
+.takeover-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.takeover-copy strong {
+  font-size: .87rem;
+}
+
+.takeover-control .takeover-copy p {
+  margin-top: 2px;
+}
+
 .turn-symbol {
   display: grid;
   width: 45px;
@@ -635,7 +666,8 @@
 }
 
 .own-label,
-.first-seat {
+.first-seat,
+.player-status {
   padding: 1px 4px;
   border-radius: 4px;
   font-size: .66rem;
@@ -648,6 +680,16 @@
 }
 
 .first-seat {
+  background: var(--board-gold-tint);
+  color: var(--board-gold);
+}
+
+.player-status {
+  background: #e6ebe3;
+  color: var(--board-muted);
+}
+
+.player-status.hosted {
   background: var(--board-gold-tint);
   color: var(--board-gold);
 }
@@ -770,6 +812,13 @@
   position: relative;
   min-width: 0;
   padding: clamp(12px, 4vw, 23px);
+}
+
+.dialog-countdown:not(.idle) {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  margin-bottom: 8px;
 }
 
 .dialog-contents h2 {
@@ -1066,6 +1115,12 @@
 }
 
 @media (max-width: 875px) {
+  .turn-banner.pinned-turn {
+    position: sticky;
+    z-index: 2;
+    top: 4px;
+  }
+
   .bank-personal.ledger-row {
     display: grid;
     grid-template-columns: minmax(52px, 1fr) repeat(6, minmax(0, 1fr));
@@ -1123,6 +1178,10 @@
   .turn-symbol svg {
     width: 20px;
     height: 20px;
+  }
+
+  .turn-copy {
+    flex-basis: 0;
   }
 
   .turn-banner .remaining-players {

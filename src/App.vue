@@ -35,6 +35,7 @@ import { tap } from "./sound";
 import GameBoard from "./GameBoard.vue";
 import ModalShell from "./ModalShell.vue";
 import RuleBook from "./RuleBook.vue";
+import TurnCountdown from "./TurnCountdown.vue";
 
 type Screen = "home" | "solo" | "room";
 type Modal = "create" | "join" | "rules" | "leave" | "newSolo" | null;
@@ -55,7 +56,7 @@ const soloView = computed(() =>
 const hasSolo = computed(
   () => !!soloView.value && soloView.value.phase !== "finished",
 );
-const { room, seat, connected, enter, send, act, leave, disconnect } = useRoom(
+const { room, seat, connected, turnSeconds, enter, send, act, leave, disconnect } = useRoom(
   (s) => {
     error.value = s;
   },
@@ -84,6 +85,16 @@ const abandoned = computed(
 const lostPlayers = computed(
   () => room.value?.members.filter((m) => !m.online || m.left) ?? [],
 );
+const pendingOfflinePlayers = computed(() =>
+  lostPlayers.value.filter((m) => !m.left && m.controller === "human"),
+);
+const visibleTurnSeconds = computed(() => {
+  const game = room.value?.game;
+  const currentId = game?.players[game.turn]?.id;
+  return room.value?.members.some((m) => m.id === currentId && m.controller === "human")
+    ? turnSeconds.value
+    : null;
+});
 const lastRoom = ref(previousRoom());
 const modeCards = [
   {
@@ -441,19 +452,19 @@ onUnmounted(() => {
         @rematch="rematch"
     /></template>
     <template v-else-if="screen === 'room' && room && seat">
-      <div class="room-warning" v-if="!connected">
+      <div class="room-warning" v-if="!connected" role="status">
         <LoaderCircle :size="16" class="spin" />正在重新连接，已保留你的座位。
       </div>
       <div
         class="room-warning"
         v-else-if="room.status === 'playing' && lostPlayers.length"
       >
-        <span
-          >{{
-            lostPlayers.map((m) => m.name).join("、")
-          }}
-          已离线，座位已保留。</span
-        ><button
+        <span v-if="pendingOfflinePlayers.length">
+          {{ pendingOfflinePlayers.map((m) => m.name).join("、") }} 已掉线，满 60 秒或回合超时后由电脑托管。
+        </span>
+        <span v-else>离开或掉线的席位已由电脑托管，牌局可以继续。</span>
+        <span>所有在线玩家都同意才会提前结束本局。</span>
+        <button
           class="text-button"
           :disabled="busy || myMember?.endVote"
           @click="command('room:endVote')"
@@ -466,12 +477,16 @@ onUnmounted(() => {
         :game="room.game"
         :player-id="seat.playerId"
         :room-code="room.code"
+        :members="room.members"
+        :turn-seconds="visibleTurnSeconds"
+        :overlay-open="modal === 'leave'"
         mode="room"
         :busy="busy || !connected"
         :message="error"
         @action="play"
         @leave="openModal('leave')"
         @rematch="rematch"
+        @takeover="command('room:takeover')"
       />
       <section v-else class="lobby-pane">
         <div class="lobby-card">
@@ -652,12 +667,17 @@ onUnmounted(() => {
         </div>
       </div>
       <div v-else class="confirm-body">
-        <p>暂回大厅会保留座位。离开房间后，这个座位将无法恢复。</p>
+        <TurnCountdown v-if="room?.status === 'playing'" class="leave-countdown" :seconds="visibleTurnSeconds" />
+        <template v-if="room?.status === 'playing'">
+          <p><strong>暂回大厅</strong>会保留座位。掉线满 60 秒或回合超时后，电脑会接手。托管期间回来可点「接管」。</p>
+          <p><strong>离开房间</strong>后，电脑会立即接手并打完本局，这个座位将无法恢复。</p>
+        </template>
+        <p v-else>暂回大厅会保留座位。离开房间后，这个座位将无法恢复。</p>
         <p v-if="error" class="form-error">{{ error }}</p>
         <div class="lobby-buttons">
           <button
             class="plain-button"
-            :disabled="busy"
+            :disabled="busy || !connected"
             @click="
               perform(async () => {
                 await leave();

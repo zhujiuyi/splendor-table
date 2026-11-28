@@ -639,6 +639,10 @@ button svg {
   color: var(--muted);
   font-size: 14px;
 }
+.confirm-body p + p,
+.leave-countdown:not(.idle) + p {
+  margin-top: 8px;
+}
 .lobby-buttons {
   justify-content: space-between;
   margin-top: 19px;

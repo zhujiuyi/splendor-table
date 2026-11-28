@@ -1,7 +1,11 @@
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
 import type { Server, Socket } from 'socket.io'
-import { applyAction, createGame, viewGame } from '../shared/game'
+import { createGame, viewGame } from '../shared/game'
 import type { ClientRoomEvents, RoomMember, RoomReply, RoomView, ServerRoomEvents, SuccessReply } from './protocol'
+import {
+  applyRoomAction, clearRoomDeadlines, createControlTimers, currentMember, expireControl,
+  setBotController, setHumanController, startOfflineGrace, TURN_LIMIT_MS,
+} from './room-control'
 import { readAction, readCode, readName, RoomError } from './room-input'
 import type { RoomStore, StoredMember, StoredRoom } from './room-store'
 
@@ -28,14 +32,15 @@ function hashToken(token: string): string {
 function createMember(name: string): { member: StoredMember; token: string } {
   const token = randomBytes(32).toString('base64url')
   return {
-    member: { id: randomUUID(), name, tokenHash: hashToken(token), ready: false },
+    member: { id: randomUUID(), name, tokenHash: hashToken(token), ready: false, controller: 'human' },
     token,
   }
 }
 
-export function registerRooms(io: RoomServer, store: RoomStore): void {
+export function registerRooms(io: RoomServer, store: RoomStore): () => void {
   const connections = new Map<string, Map<string, Set<RoomSocket>>>()
   const votes = new Map<string, Set<string>>()
+  const timers = createControlTimers(store, broadcast)
 
   function makeCode(): string {
     let code: string
@@ -66,7 +71,7 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
     socket.data.seat = { code, playerId }
   }
 
-  function detach(socket: RoomSocket): string | undefined {
+  function detach(socket: RoomSocket): Seat | undefined {
     const seat = socket.data.seat
     if (!seat) return
     delete socket.data.seat
@@ -78,7 +83,7 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
     players.delete(seat.playerId)
     if (!players.size) connections.delete(seat.code)
     votes.delete(seat.code)
-    return seat.code
+    return seat
   }
 
   function leaveSeat(socket: RoomSocket, code: string, playerId: string): void {
@@ -90,7 +95,8 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
     }
   }
 
-  function publish(room: StoredRoom): void {
+  function broadcast(room: StoredRoom): void {
+    if (room.status !== 'playing') votes.delete(room.code)
     const players = connections.get(room.code)
     if (!players) return
     const roomVotes = votes.get(room.code)
@@ -99,10 +105,15 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
       name: member.name,
       ready: member.ready,
       online: players.has(member.id),
+      controller: member.controller,
+      ...(member.botReason ? { botReason: member.botReason } : {}),
+      ...(member.offlineDeadline !== undefined ? { offlineDeadline: member.offlineDeadline } : {}),
+      ...(member.takeoverPending ? { takeoverPending: true } : {}),
       ...(member.tokenHash === null ? { left: true } : {}),
       ...(roomVotes?.has(member.id) ? { endVote: true } : {}),
     }))
 
+    const serverNow = Date.now()
     for (const [playerId, sockets] of players) {
       const game = room.game ? viewGame(room.game, playerId) : null
       if (game) {
@@ -116,12 +127,19 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
         code: room.code,
         hostId: room.hostId,
         status: room.status,
+        serverNow,
+        turnDeadline: room.turnDeadline,
         members,
         game,
         ...(room.endReason ? { endReason: room.endReason } : {}),
       }
       for (const socket of sockets) socket.emit('room:state', view)
     }
+  }
+
+  function publish(room: StoredRoom): void {
+    timers.schedule(room)
+    broadcast(room)
   }
 
   function requireUnseated(socket: RoomSocket): void {
@@ -134,10 +152,31 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
     return room
   }
 
-  function currentRoom(socket: RoomSocket): { room: StoredRoom; playerId: string } {
+  function currentRoom(socket: RoomSocket): { room: StoredRoom; member: StoredMember; now: number } {
     const seat = socket.data.seat
     if (!seat) throw new RoomError('请先加入房间。')
-    return { room: findRoom(seat.code), playerId: seat.playerId }
+    const room = findRoom(seat.code)
+    const member = room.members.find(candidate => candidate.id === seat.playerId)
+    if (!member?.tokenHash) throw new RoomError('你的座位已经离开房间。')
+    const now = Date.now()
+    if (expireControl(room, now)) {
+      store.save(room)
+      publish(room)
+    }
+    return { room, member, now }
+  }
+
+  const recoveredAt = Date.now()
+  for (const room of store.playingRooms()) {
+    if (!room.members.some(member => member.tokenHash)) {
+      store.remove(room.code)
+      continue
+    }
+    room.turnDeadline ??= recoveredAt + TURN_LIMIT_MS
+    for (const member of room.members) startOfflineGrace(member, recoveredAt)
+    expireControl(room, recoveredAt)
+    store.save(room)
+    timers.schedule(room)
   }
 
   io.on('connection', socket => {
@@ -169,6 +208,7 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
         members: [member],
         game: null,
         revision: -1,
+        turnDeadline: null,
       }
       store.create(room)
       attach(socket, code, member.id)
@@ -197,26 +237,28 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
       if (!member) throw new RoomError('回房凭证已失效，请从首页重新加入房间。')
       const previous = socket.data.seat
       if (previous && (previous.code !== code || previous.playerId !== member.id)) requireUnseated(socket)
+      const expired = expireControl(room, Date.now())
+      const wasOffline = member.offlineDeadline !== undefined
+      delete member.offlineDeadline
+      if (expired || wasOffline) store.save(room)
       attach(socket, code, member.id)
       return { room, reply: { ok: true, code, playerId: member.id } }
     }))
 
     socket.on('room:ready', receive((payload: { ready: boolean }) => {
-      const { room, playerId } = currentRoom(socket)
+      const { room, member } = currentRoom(socket)
       const ready = payload?.ready
       if (room.status !== 'lobby') throw new RoomError('准备只能在等候室操作。')
       if (typeof ready !== 'boolean') throw new RoomError('准备状态有误。')
-      const member = room.members.find(seat => seat.id === playerId)
-      if (!member) throw new RoomError('你的座位已经离开房间。')
       member.ready = ready
       store.save(room)
       return { room }
     }))
 
     socket.on('room:start', receive(() => {
-      const { room, playerId } = currentRoom(socket)
+      const { room, member } = currentRoom(socket)
       if (room.status !== 'lobby') throw new RoomError('房间已离开等候室。')
-      if (room.hostId !== playerId) throw new RoomError('请等待房主开始。')
+      if (room.hostId !== member.id) throw new RoomError('请等待房主开始。')
       const online = room.members.filter(member => isOnline(room.code, member.id))
       if (online.length < 2) throw new RoomError('至少需要 2 名在线玩家才能开始。')
       if (online.some(member => member.id !== room.hostId && !member.ready)) {
@@ -227,12 +269,14 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
       room.members = online
       room.revision += 1
       room.status = 'playing'
+      room.turnDeadline = Date.now() + TURN_LIMIT_MS
       store.save(room)
       return { room }
     }))
 
     socket.on('game:action', receive((payload: Parameters<ClientRoomEvents['game:action']>[0]) => {
-      const { room, playerId } = currentRoom(socket)
+      const { room, member } = currentRoom(socket)
+      const playerId = member.id
       const revision = payload?.revision
       const actionId = payload?.actionId
       if (!Number.isSafeInteger(revision) || typeof actionId !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(actionId)) {
@@ -244,38 +288,47 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
         return { room }
       }
       if (room.status !== 'playing' || !room.game) throw new RoomError('当前房间没有进行中的牌局。')
+      if (member.controller !== 'human') throw new RoomError('你的座位正在由电脑托管，请接管后再操作。')
       if (room.revision !== revision) throw new RoomError('桌面已更新，请按当前局面重新操作。')
 
       const action = readAction(payload?.action)
       try {
-        room.game = applyAction(room.game, playerId, action)
+        applyRoomAction(room, playerId, action)
       } catch (error) {
         throw new RoomError(error instanceof Error ? error.message : '当前无法执行此动作。')
       }
-      room.revision += 1
-      if (room.game.phase === 'finished') {
-        room.status = 'finished'
-        room.endReason = 'completed'
-      }
       store.saveAction(room, { playerId, actionId, revision })
-      if (room.status === 'finished') votes.delete(room.code)
+      return { room }
+    }))
+
+    socket.on('room:takeover', receive(() => {
+      const { room, member, now } = currentRoom(socket)
+      if (room.status !== 'playing') throw new RoomError('当前房间没有进行中的牌局。')
+      if (member.controller === 'human' || member.takeoverPending) return { room }
+
+      if (currentMember(room) === member && room.turnDeadline !== null && room.turnDeadline <= now) {
+        member.takeoverPending = true
+      } else {
+        setHumanController(member)
+      }
+      store.save(room)
       return { room }
     }))
 
     socket.on('room:endVote', receive(() => {
-      const { room, playerId } = currentRoom(socket)
+      const { room, member } = currentRoom(socket)
       if (room.status !== 'playing') throw new RoomError('当前没有进行中的牌局。')
       const online = room.members.filter(member => isOnline(room.code, member.id))
       if (online.length === room.members.length) throw new RoomError('有玩家离线时可以发起结束本局。')
 
       const roomVotes = new Set(votes.get(room.code))
-      roomVotes.add(playerId)
+      roomVotes.add(member.id)
       if (online.every(member => roomVotes.has(member.id))) {
         room.status = 'finished'
         room.endReason = 'abandoned'
         room.revision += 1
+        clearRoomDeadlines(room)
         store.save(room)
-        votes.delete(room.code)
       } else {
         votes.set(room.code, roomVotes)
       }
@@ -283,39 +336,41 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
     }))
 
     socket.on('room:rematch', receive(() => {
-      const { room, playerId } = currentRoom(socket)
+      const { room, member } = currentRoom(socket)
       if (room.status !== 'finished') throw new RoomError('请等本局结束后再开始下一局。')
       const firstOnline = room.members.find(member => isOnline(room.code, member.id))
       const rematchHost = isOnline(room.code, room.hostId) ? room.hostId : firstOnline?.id
-      if (rematchHost !== playerId) throw new RoomError('请等待房主返回等候室。')
+      if (rematchHost !== member.id) throw new RoomError('请等待房主返回等候室。')
 
       room.members = room.members.filter(member => isOnline(room.code, member.id))
-      room.hostId = playerId
+      room.hostId = member.id
       room.status = 'lobby'
       room.game = null
       delete room.endReason
-      for (const member of room.members) member.ready = false
+      for (const seat of room.members) {
+        seat.ready = false
+        setHumanController(seat)
+      }
       store.save(room)
-      votes.delete(room.code)
       return { room }
     }))
 
     socket.on('room:leave', receive(() => {
       if (!socket.data.seat) return {}
-      const { room, playerId } = currentRoom(socket)
+      const { room, member } = currentRoom(socket)
+      const playerId = member.id
       const remaining = room.members.filter(member => member.id !== playerId && member.tokenHash)
       if (!remaining.length) {
         store.remove(room.code)
+        timers.cancel(room.code)
         leaveSeat(socket, room.code, playerId)
         return {}
       }
 
       if (room.status === 'playing') {
-        const member = room.members.find(seat => seat.id === playerId)
-        if (member) {
-          member.tokenHash = null
-          member.ready = false
-        }
+        member.tokenHash = null
+        member.ready = false
+        setBotController(member, 'left')
       } else {
         room.members = remaining
       }
@@ -329,9 +384,19 @@ export function registerRooms(io: RoomServer, store: RoomStore): void {
     }))
 
     socket.on('disconnect', () => {
-      const code = detach(socket)
-      const room = code ? store.find(code) : undefined
-      if (room) publish(room)
+      const seat = detach(socket)
+      if (!seat) return
+      const room = store.find(seat.code)
+      if (!room) return
+      if (room.status === 'playing') {
+        const now = Date.now()
+        const expired = expireControl(room, now)
+        const member = room.members.find(candidate => candidate.id === seat.playerId)
+        const wentOffline = member ? startOfflineGrace(member, now) : false
+        if (expired || wentOffline) store.save(room)
+      }
+      publish(room)
     })
   })
+  return timers.stop
 }

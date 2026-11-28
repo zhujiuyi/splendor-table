@@ -1,6 +1,7 @@
-import { ref, shallowRef } from "vue";
+import { onMounted, onUnmounted, ref, shallowRef } from "vue";
 import { io, type Socket } from "socket.io-client";
-import type { GameAction, GameView } from "../shared/game";
+import type { RoomReply, RoomView, SuccessReply } from "../server/protocol";
+import type { GameAction } from "../shared/game";
 import { readSaved, save } from "./storage";
 
 interface Credentials {
@@ -8,30 +9,7 @@ interface Credentials {
   token: string;
   playerId: string;
 }
-interface Member {
-  id: string;
-  name: string;
-  online: boolean;
-  ready: boolean;
-  left?: boolean;
-  endVote?: boolean;
-}
-export interface Room {
-  code: string;
-  hostId: string;
-  members: Member[];
-  status: "lobby" | "playing" | "finished";
-  game: GameView | null;
-  endReason?: "completed" | "abandoned";
-}
-interface Reply {
-  ok: boolean;
-  error?: string;
-  code?: string;
-  token?: string;
-  playerId?: string;
-}
-
+const COUNTDOWN_SECONDS = 20;
 const key = (code: string) => "splendor:seat:" + code;
 export const savedSeat = (code: string) => readSaved<Credentials>(key(code));
 export const previousRoom = () => readSaved<string>("splendor:last-room");
@@ -46,10 +24,48 @@ export function useRoom(
   report: (s: string) => void,
   lostSeat: (s: string) => void,
 ) {
-  const room = shallowRef<Room | null>(null);
+  const room = shallowRef<RoomView | null>(null);
   const seat = shallowRef<Credentials | null>(null);
   const connected = ref(false);
+  const turnSeconds = ref<number | null>(null);
   let socket: Socket | null = null;
+  let clockSample: { serverNow: number; receivedAt: number } | null = null;
+  let turnTimer = 0;
+
+  function serverTimeAt(localTime: number) {
+    return clockSample && clockSample.serverNow + (localTime - clockSample.receivedAt);
+  }
+  function remainingTurnTime() {
+    const deadline = room.value?.status === "playing" ? room.value.turnDeadline : null;
+    const now = serverTimeAt(performance.now());
+    return deadline == null || now === null ? null : Math.max(0, deadline - now);
+  }
+  function refreshTurnClock() {
+    window.clearTimeout(turnTimer);
+    const remaining = remainingTurnTime();
+    if (remaining === null) {
+      turnSeconds.value = null;
+      return;
+    }
+    const seconds = Math.ceil(remaining / 1000);
+    turnSeconds.value = seconds <= COUNTDOWN_SECONDS ? seconds : null;
+    if (remaining > 0) {
+      const nextSecond = Math.min(COUNTDOWN_SECONDS, seconds - 1);
+      turnTimer = window.setTimeout(refreshTurnClock, Math.ceil(remaining - nextSecond * 1000));
+    }
+  }
+  onMounted(() => {
+    document.addEventListener("visibilitychange", refreshTurnClock);
+    window.addEventListener("focus", refreshTurnClock);
+    window.addEventListener("pageshow", refreshTurnClock);
+  });
+  onUnmounted(() => {
+    document.removeEventListener("visibilitychange", refreshTurnClock);
+    window.removeEventListener("focus", refreshTurnClock);
+    window.removeEventListener("pageshow", refreshTurnClock);
+    window.clearTimeout(turnTimer);
+  });
+
   function clearSeat() {
     if (seat.value) {
       save(key(seat.value.code), null);
@@ -65,10 +81,12 @@ export function useRoom(
     room.value = null;
     seat.value = null;
     connected.value = false;
+    clockSample = null;
+    refreshTurnClock();
   }
-  async function send(event: string, data: object): Promise<Reply> {
+  async function send(event: string, data: object): Promise<SuccessReply> {
     if (!socket?.connected) throw new Error("尚未连上房间服务，请稍后重试。");
-    let reply: Reply;
+    let reply: RoomReply;
     try {
       reply = await socket.timeout(7500).emitWithAck(event, data);
     } catch {
@@ -85,8 +103,15 @@ export function useRoom(
       timeout: 6500,
     });
     socket = instance;
-    instance.on("room:state", (state: Room) => {
+    instance.on("room:state", (state: RoomView) => {
+      const receivedAt = performance.now();
+      const previousTime = state.turnDeadline === room.value?.turnDeadline
+        ? serverTimeAt(receivedAt)
+        : null;
+      clockSample = { serverNow: Math.max(state.serverNow, previousTime ?? state.serverNow), receivedAt };
       room.value = state;
+      refreshTurnClock();
+      connected.value = true;
     });
     instance.on("room:notice", (notice: { message: string }) => {
       clearSeat();
@@ -97,7 +122,6 @@ export function useRoom(
       connected.value = false;
     });
     instance.on("connect", async () => {
-      connected.value = true;
       if (seat.value) {
         try {
           await send("room:resume", seat.value);
@@ -150,8 +174,13 @@ export function useRoom(
     }
   }
   async function act(action: GameAction) {
-    const revision = room.value?.game?.revision;
-    if (revision === undefined) throw new Error("正在恢复牌桌。");
+    const current = room.value;
+    const revision = current?.game?.revision;
+    if (!connected.value || !current || revision === undefined) throw new Error("正在恢复牌桌。");
+    if (current.members.find((member) => member.id === seat.value?.playerId)?.controller === "bot") {
+      throw new Error("请先接管你的座位。");
+    }
+    if (remainingTurnTime() === 0) throw new Error("回合时间已到，正在更新牌桌。");
     const nonce = Array.from(crypto.getRandomValues(new Uint32Array(3)))
       .map((n) => n.toString(36))
       .join("");
@@ -162,5 +191,5 @@ export function useRoom(
     clearSeat();
     disconnect();
   }
-  return { room, seat, connected, enter, send, act, leave, disconnect };
+  return { room, seat, connected, turnSeconds, enter, send, act, leave, disconnect };
 }
