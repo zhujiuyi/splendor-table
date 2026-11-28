@@ -76,7 +76,7 @@ const art = computed(() => ({
   box-shadow: inset 0 0 0 1px #fff8e9;
 }
 
-.development-card:focus-visible {
+.development-card[type='button']:focus-visible {
   outline: 2px solid #80501b;
   outline-offset: 1px;
 }
